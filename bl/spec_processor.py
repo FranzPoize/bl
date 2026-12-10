@@ -82,11 +82,11 @@ class BLReturn(Enum):
     ERROR = 1
 
 
-@dataclass(kw_only=True)
+@dataclass()
 class SpecProcessingResult:
     return_code: BLReturn
-    fetch_output: list[str]
     name: str
+    fetch_outputs: list[str]
     exception: Exception
 
 
@@ -828,14 +828,29 @@ class RepoProcessor:
             # a list of modules
             try:
                 ret, fetch_outputs = await self.process_repo(module_path, symlink_modules, git_modules)
-                return ret, self.name, fetch_outputs
+                return SpecProcessingResult(
+                    BLReturn.SUCCESS if ret == 0 else BLReturn.ERROR,
+                    self.name,
+                    fetch_outputs,
+                    None,
+                )
 
             except Exception as e:
                 self.progress.update(self.task_id, status=f"[red]Error: {str(e)}")
                 raise e
-                return SpecProcessingResult(-1, self.name, [], e)
+                return SpecProcessingResult(
+                    BLReturn.ERROR,
+                    self.name,
+                    [],
+                    e,
+                )
 
-        return SpecProcessingResult(0, self.name, [])
+        return SpecProcessingResult(
+            BLReturn.ERROR,
+            self.name,
+            [],
+            None,
+        )
 
 
 async def process_project(
@@ -894,14 +909,13 @@ async def process_project(
 
         # Collect all fetch outputs and print at the end, grouped by repo
         for result in results:
-            return_code, name, fetch_outputs = result
             name = result.name
             fetch_outputs = result.fetch_outputs
             if fetch_outputs:
                 console.print(f"[green1]✔ [/green1][orange1] {name}[/orange1]")
                 console.print("".join(fetch_outputs))
 
-        in_errors = [r for r in results if results.return_code == BLReturn.ERROR]
+        in_errors = [r for r in results if r.return_code == BLReturn.ERROR]
         if len(in_errors) > 0:
             for r in in_errors:
                 console.print(f"[red]{r.name}[/red]:\n[bright_black]{traceback.print_exception(r.exception)}[/]")

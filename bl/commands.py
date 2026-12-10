@@ -160,7 +160,7 @@ def run_bl_from_args(args, parser):
 
             if args.remove:
                 remove_editable(repository_name, args.config, args.workdir)
-            if args.list:
+            elif args.list:
                 list_editable(args.config, args.workdir)
             else:
                 asyncio.run(make_editable(repository_name, args.config, args.workdir))

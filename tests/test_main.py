@@ -146,7 +146,7 @@ def test_edit_dot_reports_discovery_errors_without_editing(monkeypatch, tmp_path
     monkeypatch.chdir(directory)
     monkeypatch.setattr(commands, "make_editable", unexpected_edit)
 
-    with pytest.raises(SystemExit) as exc:
+    with pytest.raises(ValueError) as exc:
         run_cli("edit", ".")
 
     assert exc.value.code == 2

@@ -93,6 +93,7 @@ one repository with `-r`.
 bl edit server-tools
 bl edit .
 bl edit --list
+bl edit server-tools --remove
 ```
 
 Use `bl edit NAME` before committing locally. BL disables sparse checkout,
@@ -104,15 +105,7 @@ From inside a checkout, `bl edit .` selects the repository containing the curren
 directory, including repositories with a custom `target_folder`. BL first checks
 `odoo/spec.yaml` under the current directory, then looks for `spec.yaml` in the
 current directory and up to seven parents. Use `-c` to select a spec explicitly.
-
-To remove a saved editable entry and see which entries remain, use both flags together.
-
-```bash
-bl edit server-tools --remove --list
 ```
-
-In the current implementation, `--remove` on its own
-continues into the operation that makes the repository editable again.
 
 ### Clean
 
