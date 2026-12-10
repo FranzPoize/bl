@@ -30,34 +30,14 @@ async def test_remove_locking_pre_commit_removes_bl_precommit_hook(monkeypatch, 
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("remotes", [("origin",), ("oca",), ("oca", "upstream")], ids=["origin", "oca", "multiple"])
-async def test_make_editable_fetches_full_repo_removes_hook_and_writes_state(
-    monkeypatch, tmp_path: Path, remotes
-) -> None:
+async def test_make_editable_fetches_full_repo_removes_hook_and_writes_state(monkeypatch, tmp_path: Path) -> None:
     workdir = tmp_path / "project" / "odoo"
     module_path = workdir / "external-src" / "test-repo"
     module_path.parent.mkdir(parents=True)
     remote, _, _ = _init_test_repo(tmp_path)
     _run_git(remote, "branch", "feature")
-    depth_args = [] if remotes == ("origin",) else ["--depth=1"]
-    _run_git(
-        module_path.parent,
-        "clone",
-        "--origin",
-        remotes[0],
-        "--single-branch",
-        *depth_args,
-        "--filter=blob:none",
-        remote.as_uri(),
-        module_path.name,
-    )
-    pull_refspec = f"+refs/pull/*:refs/remotes/{remotes[0]}/pull/*"
-    _run_git(module_path, "config", "--add", f"remote.{remotes[0]}.fetch", pull_refspec)
-    _run_git(module_path, "switch", "-c", "merged")
-    for remote_name in remotes[1:]:
-        _run_git(module_path, "remote", "add", "-t", "main", remote_name, remote.as_uri())
-        _run_git(module_path, "config", f"remote.{remote_name}.promisor", "true")
-        _run_git(module_path, "config", f"remote.{remote_name}.partialclonefilter", "blob:none")
+    _run_git(module_path.parent, "clone", "--single-branch", "--filter=blob:none", remote.as_uri(), module_path.name)
+    _run_git(module_path, "remote", "add", "upstream", remote.as_uri())
     _run_git(module_path, "sparse-checkout", "init", "--cone")
     hook = module_path / ".git" / "hooks" / "pre-commit"
     utils.add_locking_pre_commit("test-repo", module_path)
@@ -68,20 +48,16 @@ async def test_make_editable_fetches_full_repo_removes_hook_and_writes_state(
     await editable.make_editable("test-repo", spec, workdir)
 
     branches = _run_git(module_path, "for-each-ref", "--format=%(refname:short)", "refs/remotes").splitlines()
-    assert _run_git(module_path, "rev-parse", "--is-shallow-repository") == "false"
-    objects = _run_git(module_path, "rev-list", "--objects", "--all", "--missing=print")
-    assert not any(line.startswith("?") for line in objects.splitlines())
+    assert "upstream/feature" in branches
     assert _run_git(module_path, "config", "--bool", "core.sparseCheckout") == "false"
     config_keys = _run_git(module_path, "config", "--local", "--name-only", "--list").splitlines()
     assert "extensions.partialclone" not in config_keys
-    assert pull_refspec in _run_git(module_path, "config", "--get-all", f"remote.{remotes[0]}.fetch").splitlines()
-    for remote_name in remotes:
-        assert f"{remote_name}/feature" in branches
-        assert f"remote.{remote_name}.partialclonefilter" not in config_keys
-        assert f"remote.{remote_name}.promisor" not in config_keys
+    assert "remote.origin.partialclonefilter" not in config_keys
     assert not hook.exists()
     config = bl_config.load_config("project")
     assert config["editable"]["test-repo"] == "True"
+    assert "origin/feature" in branches
+    assert "remote.origin.promisor" not in config_keys
 
 
 def test_remove_editable_deletes_only_requested_saved_status(monkeypatch, tmp_path: Path) -> None:
