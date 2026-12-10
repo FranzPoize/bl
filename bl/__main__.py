@@ -1,107 +1,45 @@
 import argparse
-import asyncio
-import atexit
-import json
-import logging
-import logging.handlers
-import os
-import queue
-import subprocess
-import sys
 from pathlib import Path
 
-from copier import run_copy
-from plumbum.lib import captured_stdout
-from rich.console import Console
+import argcomplete
 
-import bl
-from bl.clean_project import clean_project, show_diffs
-from bl.editable import current_repository, find_edit_spec, make_editable, remove_editable
-from bl.freezer import freeze_project
-from bl.spec_parser import load_spec_file
-from bl.spec_processor import process_project
 from bl.utils import logical_cwd
 
-err_console = Console(stderr=True)
-out_console = Console()
 
+def list_repo_folder(prefix="", parsed_args=None, **kwargs) -> list[str]:
+    if parsed_args.remove:
+        from bl.config import load_config
+        from bl.editable import find_edit_spec
+        from bl.spec_parser import load_spec_file
 
-class RichConsoleHandler(logging.Handler):
-    def __init__(self, level=logging.NOTSET):
-        super().__init__(level)
-        self._console = out_console
-        self._err_console = err_console
+        if parsed_args.config is None:
+            parsed_args.config = find_edit_spec(logical_cwd())
 
-    def emit(self, record: logging.LogRecord) -> None:
-        try:
-            msg = self.format(record)
-            level = record.levelno
-            if level >= logging.CRITICAL:
-                level_style = "bold red"
-            elif level >= logging.ERROR:
-                level_style = "red"
-            elif level >= logging.WARNING:
-                level_style = "yellow"
-            elif level >= logging.INFO:
-                level_style = "cyan"
-            else:
-                level_style = "dim"
+        project_spec = load_spec_file(parsed_args.config, None, parsed_args.workdir, [])
+        project_config_file = load_config(project_spec.workdir.absolute().parent.stem)
 
-            message = f"[{level_style}]{record.levelname}[/]: {msg}"
-            if level >= logging.ERROR or level >= logging.DEBUG:
-                self._err_console.print(message)
-            else:
-                self._console.print(message)
-            if record.exc_info:
-                self._console.print_exception()
-        except Exception:
-            self.handleError(record)
+        if "editable" not in project_config_file:
+            return []
 
+        return [repo for repo in project_config_file["editable"] if repo.startswith("prefix")]
 
-que = queue.Queue(-1)
-queue_handler = logging.handlers.QueueHandler(que)
-listener = logging.handlers.QueueListener(que, RichConsoleHandler())
+    current_depth = 0
+    directory_stack = [logical_cwd()]
+    directory_stack_index = 0
+    while current_depth < 10:
+        current_depth += 1
+        current_directory_stack_size = len(directory_stack)
+        for i in range(current_directory_stack_size - directory_stack_index):
+            current_directory = directory_stack[directory_stack_index + i]
 
+            if current_directory.stem == "external-src" and current_directory.is_dir():
+                return [r.stem for r in current_directory.iterdir() if r.stem.startswith(prefix)]
 
-def check_last_version() -> bool:
-    # TODO(franz): pip may not be named pip
-    ret = subprocess.run(["which", "pip"], capture_output=True)
-    ok = ret.returncode == 0
-    pip_target = ret.stdout.decode().strip()
-    if not ok:
-        msg = "[red]Can't find pip on this machine[/]"
+            directory_stack += [
+                c for c in list(current_directory.iterdir()) if c.is_dir() and not c.stem.startswith(".")
+            ]
 
-    pip_call = subprocess.run([pip_target, "index", "versions", "--json", "bl-odoo"], capture_output=True)
-    pip_index_ok = pip_call.returncode == 0
-    pip_return_value = pip_call.stdout.decode().strip()
-
-    json_pip_index = json.loads(pip_return_value)
-    bl_last_version = json_pip_index["versions"][0]
-    c_maj, c_min, c_patch = bl.__version__.split(".")
-    l_maj, l_min, l_patch = bl_last_version.split(".")
-
-    if c_maj < l_maj or c_min < l_min or c_patch < l_patch:
-        msg = (
-            "[red]Watch out ![/] There is a new bl version you should update "
-            + f"(Yours is {bl.__version__} != Last is {bl_last_version})"
-        )
-        border_msg = "[red]" + "#" * (len(msg) - len("[red][/]")) + "[/]"
-        out_console.print(f"{border_msg}\n{msg}\n{border_msg}\n\n")
-
-
-def setup_logging(log_level: str) -> None:
-    level = getattr(logging, log_level, logging.WARNING)
-    root_logger = logging.getLogger()
-    root_logger.handlers.clear()
-    root_logger.setLevel(level)
-    queue_handler.setFormatter(logging.Formatter("%(message)s"))
-    root_logger.addHandler(queue_handler)
-    listener.start()
-
-
-@atexit.register
-def stop_logging():
-    listener.stop()
+        directory_stack_index = current_directory_stack_size
 
 
 def run():
@@ -109,15 +47,10 @@ def run():
         description="Process a project specification.", formatter_class=argparse.ArgumentDefaultsHelpFormatter
     )
 
+    # Main Parser
     parent_parser = argparse.ArgumentParser(add_help=False)
     parent_parser.add_argument(
         "-c", "--config", type=Path, help="Path to the project specification file.", default="spec.yaml"
-    )
-    parent_parser.add_argument(
-        "-N",
-        "--no-check-version",
-        action="store_true",
-        help="Disable last version check",
     )
     parent_parser.add_argument("-z", "--frozen", type=Path, help="Path to the frozen specification file.")
     parent_parser.add_argument(
@@ -143,21 +76,36 @@ def run():
         default="WARNING",
         help="Logging level.",
     )
+    parent_parser.add_argument("-r", "--repository", type=str, help="Force update of only this repository")
 
+    # Adds Subcommands
     sub = parser.add_subparsers(help="subcommand help", dest="command")
     sub.add_parser("build", parents=[parent_parser], help="build help")
     sub.add_parser("freeze", parents=[parent_parser], help="freeze help")
     sub.add_parser("diff", parents=[parent_parser], help="Show diff for all dirty repos")
     edit_parser = sub.add_parser("edit", parents=[parent_parser], help="Make a repo editable")
+    init_parser = sub.add_parser("init", parents=[parent_parser], help="Initialize a project from a template")
+
+    # Edit Parser
     edit_parser.set_defaults(config=None)
-    edit_parser.add_argument("repository_name", type=Path, help="Repository name, or '.' for the current repository")
+    edit_parser.add_argument(
+        "repository_name", nargs="?", type=Path, help="Repository name, or '.' for the current repository"
+    ).completer = list_repo_folder
     edit_parser.add_argument(
         "--remove",
         action="store_true",
         help="Remove the saved editable status; the next build will manage the repo again.",
     )
-    init_parser = sub.add_parser("init", parents=[parent_parser], help="Initialize a project from a template")
+    edit_parser.add_argument(
+        "--list",
+        action="store_true",
+        help="Show the list of editable repositories for this project.",
+    )
+
+    # Init Parser
     init_parser.add_argument("destination", type=Path, nargs="?", default=Path("."), help="Destination directory")
+
+    # Clean Parser
     clean_parser = sub.add_parser("clean", parents=[parent_parser], help="Clean src and external-src in workdir")
     clean_parser.add_argument(
         "--remove",
@@ -180,65 +128,15 @@ def run():
         help="Just output dirty repo.",
     )
 
+    argcomplete.autocomplete(parser)
     args = parser.parse_args()
 
-    level_name = args.log_level
-    setup_logging(level_name)
+    if args.command == "edit" and not args.repository_name and not args.list:
+        edit_parser.error("<repository_name> required without --list")
 
-    if not args.no_check_version:
-        check_last_version()
+    from bl.commands import run_bl_from_args
 
-    if args.command == "init":
-        run_copy("https://github.com/akretion/docky-odoo-template-shared", args.destination)
-        sys.exit(0)
-
-    try:
-        # This is because Path.cwd() returns the resolve symbolic link path
-        # We need the unresolve symbolic link path to search for the spec.yaml
-        # upward in the hierarchy
-        edit_directory = logical_cwd()
-        if args.config is None:
-            args.config = find_edit_spec(edit_directory)
-        args.config = args.config or Path("spec.yaml")
-
-        project_spec = load_spec_file(args.config, args.frozen, args.workdir, args.config_override)
-        if project_spec is None:
-            sys.exit(1)
-
-        if args.command == "freeze":
-            asyncio.run(freeze_project(project_spec, args.frozen, concurrency=args.concurrency))
-        elif args.command == "build":
-            asyncio.run(process_project(project_spec, concurrency=args.concurrency, use_bindfs=args.use_bindfs))
-        elif args.command == "diff":
-            asyncio.run(show_diffs(project_spec))
-        elif args.command == "edit":
-            repository_name = (
-                current_repository(edit_directory, project_spec)
-                if args.repository_name == Path(".")
-                else args.repository_name
-            )
-
-            if args.remove:
-                remove_editable(repository_name, args.config, args.workdir)
-            else:
-                asyncio.run(make_editable(repository_name, args.config, args.workdir))
-        elif args.command == "clean":
-            ret = asyncio.run(
-                clean_project(
-                    project_spec,
-                    remove=args.remove,
-                    unlink=args.unlink,
-                    force=args.force,
-                    dry_run=args.dry_run,
-                )
-            )
-            if ret != 0:
-                sys.exit(1)
-    except ValueError as exc:
-        parser.error(str(exc))
-        sys.exit(1)
-    except Exception:
-        sys.exit(1)
+    run_bl_from_args(args, parser)
 
 
 if __name__ == "__main__":

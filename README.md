@@ -208,6 +208,12 @@ folder_name:
     - ../../patches/patch_folder/*
 ```
 
+## Completions
+
+Completions should work automatically except for zsh. You need pipx's site-functions in you fpath. You can add this line to your `~/.zshrc` before compinit:
+```
+fpath+=("$(pipx environment --value PIPX_COMPLETION_DIR)/zsh/site-functions")
+```
 
 ## Benchmarks
 

@@ -10,6 +10,9 @@ from bl.utils import get_module_path, remove_locking_pre_commit, run_git
 console = Console()
 
 
+# TODO(franz): This is confusing with find_spec_file
+# I kinda know why but I don't think this is good
+# the spec resolution and workdir resolution should be done once
 def find_edit_spec(directory: Path) -> Path:
     """Find the nearest spec in this directory or its first seven parents."""
     spec = directory / "odoo" / "spec.yaml"
@@ -27,17 +30,31 @@ def current_repository(directory: Path, project_spec: ProjectSpec) -> str:
     """Match a directory to the most specific repository path in the spec."""
     directory = directory.resolve()
     matches = []
+
     for name, repo in project_spec.repos.items():
         repo_path = get_module_path(project_spec.workdir, name, repo).resolve()
         if directory.is_relative_to(repo_path):
             matches.append((len(repo_path.parts), name))
     if not matches:
         raise ValueError(f"Current directory {directory} is not inside a repository listed in the spec")
+
     depth = max(depth for depth, name in matches)
     names = [name for match_depth, name in matches if match_depth == depth]
+
     if len(names) > 1:
         raise ValueError(f"Current directory matches multiple repositories in the spec: {', '.join(names)}")
     return names[0]
+
+
+def list_editable(spec: Path, workdir: Path):
+    project_spec = load_spec_file(spec, None, workdir, [])
+    project_config_file = load_config(project_spec.workdir.absolute().parent.stem)
+
+    if "editable" not in project_config_file:
+        return []
+
+    for p in project_config_file["editable"]:
+        console.print(p)
 
 
 def remove_editable(repository_name: str, spec: Path, workdir: Path) -> bool:
@@ -82,7 +99,7 @@ async def make_editable(repository_name: str, spec: Path, workdir: Path):
     ret, out, err = await run_git("fetch", "--unshallow", cwd=module_path)
 
     if ret != 0:
-        ret, out, err = await run_git("fetch", "origin", cwd=module_path)
+        ret, out, err = await run_git("fetch", "--all", cwd=module_path)
 
         if ret != 0:
             console.print(f"[red]Editable error:[/] Couldn't fetch repo\n{err}")
@@ -98,8 +115,14 @@ async def make_editable(repository_name: str, spec: Path, workdir: Path):
     # git config --unset remote.origin.partialclonefilter 2>/dev/null || true
     ret, out, err = await run_git("config", "--unset", "remote.origin.partialclonefilter", cwd=module_path)
     console.print(f"[green]Repo [yellow]{repository_name}[/] reconfigured[/]")
+    # git remote set-branches origin "*"
+    # this remove the constraint on head mapping to allow mapping all remote branches
+    ret, out, err = await run_git("remote", "set-branches", "origin", '"*"', cwd=module_path)
     # git fetch --refetch origin
-    ret, out, err = await run_git("fetch", "--refetch", "origin", cwd=module_path)
+    ret, out, err = await run_git("fetch", "--refetch", "--all", cwd=module_path)
+    if ret != 0:
+        # failed to fetch
+        return False
     console.print(f"[green]Repo [yellow]{repository_name}[/] fetched fully[/]")
     ret, out, err = await remove_locking_pre_commit(module_path)
     console.print(f"[green]Removed commit locking pre-commit in [yellow]{repository_name}[/][/]")

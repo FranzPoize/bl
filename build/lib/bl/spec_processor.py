@@ -1,22 +1,29 @@
 import asyncio
 import logging
 import os
+import traceback
 import warnings
-from os.path import exists
+from configparser import ConfigParser
+from dataclasses import dataclass
+from enum import Enum
 from pathlib import Path
 from typing import Dict, List
 
 from rich.console import Console
 from rich.live import Live
+from rich.markup import escape
 from rich.progress import BarColumn, MofNCompleteColumn, Progress, SpinnerColumn, TaskID, TextColumn
 from rich.table import Column, Table
 
+from bl.config import get_from_config, load_config
 from bl.types import CloneFlags, CloneInfo, OriginType, ProjectSpec, RefspecInfo, RepoInfo, SparseCheckoutFlags
 from bl.utils import (
+    add_locking_pre_commit,
     bl_env,
     format_diff,
     get_local_ref,
     get_module_path,
+    remove_locking_pre_commit,
     run,
     run_git,
     unlink_path,
@@ -24,6 +31,8 @@ from bl.utils import (
 
 console = Console()
 logger = logging.getLogger(__name__)
+
+# TODO (franz): Please check the todo to see if they are up to date
 
 # TODO (franz): check git version for fetch --porcelain
 
@@ -52,6 +61,8 @@ logger = logging.getLogger(__name__)
 # Link modules:
 # - link all the modules according to how Paradoxxxzero wants it to be done
 
+# TODO (franz): When a branch is not fetchable ask if the user wants to remove it
+# from the spec
 # TODO (franz): Error handling should be watch carefully because if
 # we don't exit on some error code due to the fact that git resolve to
 # the parent repo we could activate sparse checkout on a parent folder
@@ -61,6 +72,22 @@ logger = logging.getLogger(__name__)
 # - For each git command think hard and long about if the error is critical or not
 # - Put a comment about what are the consequences of the error
 # - handle the error
+# TODO (franz): Better log please
+# Store the error somewhere instead of logging it like a maniac
+# group it by repo and spit it by repo into the log file
+
+
+class BLReturn(Enum):
+    SUCCESS = 0
+    ERROR = 1
+
+
+@dataclass(kw_only=True)
+class SpecProcessingResult:
+    return_code: BLReturn
+    fetch_output: list[str]
+    name: str
+    exception: Exception
 
 
 def rich_warning(message, category, filename, lineno, file=None, line=None):
@@ -167,6 +194,14 @@ def create_clone_args(clone_info: CloneInfo) -> List[str]:
     return args
 
 
+def format_merge_ref(refspec_info: RefspecInfo) -> str:
+    """Display the original branch or PR name, including for frozen refs."""
+    ref = refspec_info.ref_name or refspec_info.refspec
+    if ref.startswith("refs/pull/") and ref.endswith("/head"):
+        ref = f"#{ref[len('refs/pull/') : -len('/head')]}"
+    return f"{refspec_info.remote}/{ref}"
+
+
 def normalize_merge_result(ret: int, out: str, err: str):
     if "CONFLICT" in out:
         return -1, out
@@ -179,7 +214,8 @@ async def print_fetch_output(name, fetch_data, module_path) -> str:
     base = fetch_data["base"]
     target = fetch_data["target"]
     fetch_output = (
-        f"\t[yellow1]{name}[/yellow1]: [yellow1]{ref}[/yellow1]: [deep_sky_blue3]Updated from [pale_turquoise1]{base[:9]}[/pale_turquoise1]"
+        f"\t[yellow1]{name}[/yellow1]: [yellow1]{ref}[/yellow1]:"
+        + f" [deep_sky_blue3]Updated from [pale_turquoise1]{base[:9]}[/pale_turquoise1]"
         + f" to [pale_turquoise1]{target[:9]}[/pale_turquoise1][/deep_sky_blue3]\n"
     )
     # TODO(franz) if the difference is not fast forwardable it needs to be ... instead of ..
@@ -190,7 +226,10 @@ async def print_fetch_output(name, fetch_data, module_path) -> str:
 
     for log in log_lines:
         hash, author, message, date = tuple(log.split("|"))
-        fetch_output += f"\t\t[navajo_white1]{hash}[/navajo_white1] [sky_blue1]{author}[/sky_blue1]: {message} [grey35]({date})[/grey35]\n"
+        fetch_output += (
+            f"\t\t[navajo_white1]{hash}[/navajo_white1] [sky_blue1]{author}[/sky_blue1]:"
+            f" {message} [grey35]({date})[/grey35]\n"
+        )
 
     return fetch_output
 
@@ -204,8 +243,9 @@ class RepoProcessor:
         self,
         workdir: Path,
         name: str,
-        semaphore: asyncio.Semaphore,
+        config_file: ConfigParser,
         repo_info: RepoInfo,
+        semaphore: asyncio.Semaphore,
         progress: Progress,
         count_progress: Progress,
         count_task: TaskID,
@@ -221,6 +261,7 @@ class RepoProcessor:
         self.count_task = count_task
         self.concurrency = concurrency
         self.use_bindfs = use_bindfs
+        self.config_file = config_file
 
     async def setup_remote_branches(self, module_path) -> tuple[int, str]:
         for remote, remote_url in self.repo_info.remotes.items():
@@ -297,6 +338,11 @@ class RepoProcessor:
             return -1, f"Repo is dirty:\n{format_diff(out)}"
         if ret != 0:
             return ret, "[red]Repo does not exist"
+
+        # We need to remove the pre-commit lock because patch won't work if the pre-commit
+        # lock is in place
+        await remove_locking_pre_commit(module_path)
+
         return 0, ""
 
     async def check_main_remote(self, module_path: Path) -> tuple[int, str]:
@@ -322,7 +368,7 @@ class RepoProcessor:
 
     async def unshallow_if_necessary(self, module_path: Path):
         s_ret, s_out, s_err = await run_git("rev-parse", "--is-shallow-repository", cwd=module_path)
-        is_shallow = s_out == "true"
+        is_shallow = s_out.strip() == "true"
         need_unshallow = len(self.repo_info.refspec_info) > 1
         if is_shallow and need_unshallow:
             ret, out, err = await run_git("pull", "--rebase", "--unshallow", cwd=module_path)
@@ -433,26 +479,23 @@ class RepoProcessor:
 
     async def merge_spec_into_tree(
         self,
-        spec: RepoInfo,
         refspec_info: RefspecInfo,
-        root_refspec_info: RefspecInfo,
+        applied_refs: List[RefspecInfo],
         module_path: Path,
     ) -> tuple[int, str]:
         local_ref = get_local_ref(refspec_info)
-        remote_ref = refspec_info.refspec
 
         self.progress.update(self.task_id, status=f"Merging {local_ref}")
         ret, out, err = await run_git("merge", "--no-edit", local_ref, cwd=module_path)
         ret, err = normalize_merge_result(ret, out, err)
 
-        if "CONFLICT" in err:
-            self.progress.update(self.task_id, status=f"[red]Merge conflict {local_ref} in {remote_ref}: {err}")
-            # In case of conflict, we might want to abort the merge
-            await run_git("merge", "--abort", cwd=module_path)
-            return ret, err
-
         if ret != 0:
-            self.progress.update(self.task_id, status=f"[red]Merge error {local_ref} in {remote_ref}: {err}")
+            is_conflict = "CONFLICT" in err
+            target = " + ".join(format_merge_ref(ref) for ref in applied_refs)
+            err = f"Merge conflict: Could not apply {format_merge_ref(refspec_info)} to {target}"
+            self.progress.update(self.task_id, status=f"[red]{escape(err)}[/red]")
+            if is_conflict:
+                await run_git("merge", "--abort", cwd=module_path)
             return ret, err
 
         return 0, ""
@@ -470,6 +513,7 @@ class RepoProcessor:
     async def fetch_multi(self, remote: str, refspec_info_list: List[RefspecInfo], module_path: Path):
         args = [
             "fetch",
+            "--force",
             "-a",
             "--porcelain",
             remote,
@@ -606,9 +650,12 @@ class RepoProcessor:
             status="Waiting...",
             total=count_step,
         )
+
         if not self.repo_info.refspec_info and not self.repo_info.paths:
             self.progress.update(self.task_id, status="[yellow]No origins defined", completed=1)
             return -1, []
+
+        is_editable = get_from_config(self.config_file, "editable", self.name) == "True"
 
         # Collect all fetch outputs to print at the end
         fetch_outputs = []
@@ -619,7 +666,7 @@ class RepoProcessor:
         #   - We should check if the remote are properly created
         #     remote can already created I don't thinkk git notifies
         #     us if the remote is not reachable
-        if self.repo_info.refspec_info:
+        if self.repo_info.refspec_info and not is_editable:
             self.progress.update(
                 self.task_id,
                 status=("Setting up repo ..."),
@@ -644,13 +691,14 @@ class RepoProcessor:
                     self.progress.update(self.task_id, status=f"[red]Could not link modules: {err}")
                 return -1, []
 
+            # Register newly named remotes before checking their configured URL.
+            ret, err = await self.setup_remote_branches(module_path)
+
             ret, err = await self.check_main_remote(module_path)
 
             if ret != 0:
                 self.progress.update(self.task_id, status=f"[red]Check main remote: {err}[/red]")
                 return -1, []
-
-            ret, err = await self.setup_remote_branches(module_path)
 
             self.progress.advance(self.task_id)
 
@@ -693,10 +741,14 @@ class RepoProcessor:
                 refspec_info = self.repo_info.refspec_info[0]
                 ret, out, err = await run_git(
                     "fetch",
+                    "--porcelain",
+                    "--force",
                     "--depth",
                     "1",
                     refspec_info.remote,
-                    f"{refspec_info.refspec}{(':' + refspec_info.refspec) if refspec_info.type == OriginType.REF else ''}",
+                    f"{refspec_info.refspec}{
+                        (':' + refspec_info.refspec) if refspec_info.type == OriginType.REF else ''
+                    }",
                     cwd=module_path,
                 )
                 # Collect shallow fetch outputs to return instead of printing
@@ -713,7 +765,7 @@ class RepoProcessor:
             await run_git("branch", "-D", "temp", cwd=module_path)
 
             if ret != 0:
-                self.progress.update(self.task_id, status=f"[red]Pulling error: {err}[/red]")
+                self.progress.update(self.task_id, status=f"[red]Pulling error: {err}{out}[/red]")
                 return -1, []
 
             self.progress.advance(self.task_id)
@@ -723,13 +775,13 @@ class RepoProcessor:
                 return ret, []
 
             # Merge everything into the main branch
+            applied_refs = [self.repo_info.refspec_info[0]]
             for refspec_info in self.repo_info.refspec_info[1:]:
-                ret, err = await self.merge_spec_into_tree(
-                    self.repo_info, refspec_info, self.repo_info.refspec_info[0], module_path
-                )
+                ret, err = await self.merge_spec_into_tree(refspec_info, applied_refs, module_path)
                 self.progress.advance(self.task_id)
                 if ret != 0:
                     return ret, []
+                applied_refs.append(refspec_info)
 
             # We sparse checkout after the merge because it's faster to do it
             # in this order
@@ -747,6 +799,10 @@ class RepoProcessor:
                 return ret, []
             self.progress.advance(self.task_id)
 
+        # Pre commit lock is put in place at the end of all the patching
+        if not is_editable:
+            add_locking_pre_commit(self.name, module_path)
+
         self.progress.update(self.task_id, status="Linking directory")
         if self.name != "odoo":
             ret, err = await self.link_all_modules(symlink_modules, module_path, self.repo_info.paths)
@@ -759,7 +815,7 @@ class RepoProcessor:
 
         return 0, fetch_outputs
 
-    async def queue_repo_task(self) -> tuple[int, str, list[str]]:
+    async def queue_repo_task(self) -> SpecProcessingResult:
         """Processes a single ModuleSpec."""
         symlink_modules = self.filter_non_link_module(self.repo_info)
         module_path = get_module_path(self.workdir, self.name, self.repo_info)
@@ -777,13 +833,19 @@ class RepoProcessor:
             except Exception as e:
                 self.progress.update(self.task_id, status=f"[red]Error: {str(e)}")
                 raise e
-                return -1, self.name, []
+                return SpecProcessingResult(-1, self.name, [], e)
 
-        return 0, self.name, []
+        return SpecProcessingResult(0, self.name, [])
 
 
-async def process_project(project_spec: ProjectSpec, concurrency: int, use_bindfs: bool = False) -> None:
+async def process_project(
+    project_spec: ProjectSpec,
+    concurrency: int,
+    use_bindfs: bool = False,
+) -> None:
     """Processes all modules in a ProjectSpec."""
+    project_name = project_spec.workdir.absolute().parent.stem
+    config_file = load_config(project_name)
     (project_spec.workdir / "external-src").mkdir(parents=True, exist_ok=True)
 
     task_list_progress = Progress(
@@ -816,8 +878,9 @@ async def process_project(project_spec: ProjectSpec, concurrency: int, use_bindf
             repo_processor = RepoProcessor(
                 project_spec.workdir,
                 name,
-                semaphore,
+                config_file,
                 repo_info,
+                semaphore,
                 task_list_progress,
                 task_count_progress,
                 count_task,
@@ -827,19 +890,18 @@ async def process_project(project_spec: ProjectSpec, concurrency: int, use_bindf
             tasks.append(repo_processor.queue_repo_task())
 
         # this should error if a task crashes
-        results = await asyncio.gather(*tasks)
+        results: list[SpecProcessingResult] = await asyncio.gather(*tasks)
 
         # Collect all fetch outputs and print at the end, grouped by repo
-        all_fetch_outputs = []
         for result in results:
             return_code, name, fetch_outputs = result
+            name = result.name
+            fetch_outputs = result.fetch_outputs
             if fetch_outputs:
-                all_fetch_outputs.append((name, fetch_outputs))
-            if return_code != 0:
-                raise Exception()
+                console.print(f"[green1]✔ [/green1][orange1] {name}[/orange1]")
+                console.print("".join(fetch_outputs))
 
-        # Print all fetch outputs grouped by repo
-        if all_fetch_outputs:
-            for repo_name, outputs in all_fetch_outputs:
-                console.print(f"[green1]✔ [/green1][orange1] {repo_name}[/orange1]")
-                console.print("".join(outputs))
+        in_errors = [r for r in results if results.return_code == BLReturn.ERROR]
+        if len(in_errors) > 0:
+            for r in in_errors:
+                console.print(f"[red]{r.name}[/red]:\n[bright_black]{traceback.print_exception(r.exception)}[/]")

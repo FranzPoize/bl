@@ -1,8 +1,11 @@
 import asyncio
 import logging
 import os
+import traceback
 import warnings
-from configparser import ConfigParser, SectionProxy
+from configparser import ConfigParser
+from dataclasses import dataclass
+from enum import Enum
 from pathlib import Path
 from typing import Dict, List
 
@@ -12,7 +15,6 @@ from rich.markup import escape
 from rich.progress import BarColumn, MofNCompleteColumn, Progress, SpinnerColumn, TaskID, TextColumn
 from rich.table import Column, Table
 
-from bl import config
 from bl.config import get_from_config, load_config
 from bl.types import CloneFlags, CloneInfo, OriginType, ProjectSpec, RefspecInfo, RepoInfo, SparseCheckoutFlags
 from bl.utils import (
@@ -73,6 +75,19 @@ logger = logging.getLogger(__name__)
 # TODO (franz): Better log please
 # Store the error somewhere instead of logging it like a maniac
 # group it by repo and spit it by repo into the log file
+
+
+class BLReturn(Enum):
+    SUCCESS = 0
+    ERROR = 1
+
+
+@dataclass(kw_only=True)
+class SpecProcessingResult:
+    return_code: BLReturn
+    fetch_output: list[str]
+    name: str
+    exception: Exception
 
 
 def rich_warning(message, category, filename, lineno, file=None, line=None):
@@ -199,7 +214,8 @@ async def print_fetch_output(name, fetch_data, module_path) -> str:
     base = fetch_data["base"]
     target = fetch_data["target"]
     fetch_output = (
-        f"\t[yellow1]{name}[/yellow1]: [yellow1]{ref}[/yellow1]: [deep_sky_blue3]Updated from [pale_turquoise1]{base[:9]}[/pale_turquoise1]"
+        f"\t[yellow1]{name}[/yellow1]: [yellow1]{ref}[/yellow1]:"
+        + f" [deep_sky_blue3]Updated from [pale_turquoise1]{base[:9]}[/pale_turquoise1]"
         + f" to [pale_turquoise1]{target[:9]}[/pale_turquoise1][/deep_sky_blue3]\n"
     )
     # TODO(franz) if the difference is not fast forwardable it needs to be ... instead of ..
@@ -210,7 +226,10 @@ async def print_fetch_output(name, fetch_data, module_path) -> str:
 
     for log in log_lines:
         hash, author, message, date = tuple(log.split("|"))
-        fetch_output += f"\t\t[navajo_white1]{hash}[/navajo_white1] [sky_blue1]{author}[/sky_blue1]: {message} [grey35]({date})[/grey35]\n"
+        fetch_output += (
+            f"\t\t[navajo_white1]{hash}[/navajo_white1] [sky_blue1]{author}[/sky_blue1]:"
+            f" {message} [grey35]({date})[/grey35]\n"
+        )
 
     return fetch_output
 
@@ -796,7 +815,7 @@ class RepoProcessor:
 
         return 0, fetch_outputs
 
-    async def queue_repo_task(self) -> tuple[int, str, list[str]]:
+    async def queue_repo_task(self) -> SpecProcessingResult:
         """Processes a single ModuleSpec."""
         symlink_modules = self.filter_non_link_module(self.repo_info)
         module_path = get_module_path(self.workdir, self.name, self.repo_info)
@@ -814,12 +833,16 @@ class RepoProcessor:
             except Exception as e:
                 self.progress.update(self.task_id, status=f"[red]Error: {str(e)}")
                 raise e
-                return -1, self.name, []
+                return SpecProcessingResult(-1, self.name, [], e)
 
-        return 0, self.name, []
+        return SpecProcessingResult(0, self.name, [])
 
 
-async def process_project(project_spec: ProjectSpec, concurrency: int, use_bindfs: bool = False) -> None:
+async def process_project(
+    project_spec: ProjectSpec,
+    concurrency: int,
+    use_bindfs: bool = False,
+) -> None:
     """Processes all modules in a ProjectSpec."""
     project_name = project_spec.workdir.absolute().parent.stem
     config_file = load_config(project_name)
@@ -867,22 +890,18 @@ async def process_project(project_spec: ProjectSpec, concurrency: int, use_bindf
             tasks.append(repo_processor.queue_repo_task())
 
         # this should error if a task crashes
-        results = await asyncio.gather(*tasks)
+        results: list[SpecProcessingResult] = await asyncio.gather(*tasks)
 
         # Collect all fetch outputs and print at the end, grouped by repo
-        all_fetch_outputs = []
-        return_codes = []
         for result in results:
             return_code, name, fetch_outputs = result
-            return_codes.append(return_code)
+            name = result.name
+            fetch_outputs = result.fetch_outputs
             if fetch_outputs:
-                all_fetch_outputs.append((name, fetch_outputs))
+                console.print(f"[green1]✔ [/green1][orange1] {name}[/orange1]")
+                console.print("".join(fetch_outputs))
 
-        # Print all fetch outputs grouped by repo
-        if all_fetch_outputs:
-            for repo_name, outputs in all_fetch_outputs:
-                console.print(f"[green1]✔ [/green1][orange1] {repo_name}[/orange1]")
-                console.print("".join(outputs))
-
-        if any([r != 0 for r in return_codes]):
-            raise Exception()
+        in_errors = [r for r in results if results.return_code == BLReturn.ERROR]
+        if len(in_errors) > 0:
+            for r in in_errors:
+                console.print(f"[red]{r.name}[/red]:\n[bright_black]{traceback.print_exception(r.exception)}[/]")

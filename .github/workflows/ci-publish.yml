@@ -93,6 +93,13 @@ jobs:
           python-version: "3.14"
           enable-cache: false
 
+      - name: Make completions
+        run:
+          mkdir -p completions
+          uv run register-python-argcomplete --shell bash bl > completions/bl
+          uv run register-python-argcomplete --shell zsh bl > completions/_bl
+          uv run register-python-argcomplete --shell fish bl > completions/bl.fish
+
       - name: Build distribution
         run: uv build
 

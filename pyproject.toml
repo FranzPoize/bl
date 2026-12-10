@@ -6,6 +6,7 @@ authors = [
   { name="Your Name", email="your.email@example.com" },
 ]
 dependencies = [
+    "argcomplete>=3.8.0",
     "copier",
     "rich",
     "ruamel-yaml>=0.19.1",
@@ -30,12 +31,22 @@ dev = [
 [project.scripts]
 bl = "bl.__main__:run"
 
+[project.urls]
+"Homepage" = "https://github.com/FranzPoize/bl/"
+"Bug Tracker" = "https://github.com/FranzPoize/bl/issues"
+"Documentation" = "https://github.com/FranzPoize/bl/#readme"
+
 [build-system]
 requires = ["setuptools>=61.0"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools]
 packages = ["bl"]
+
+[tool.setuptools.data-files]
+"share/bash-completion/completions" = ["completions/bl"]
+"share/zsh/site-functions"          = ["completions/_bl"]
+"share/fish/vendor_completions.d"   = ["completions/bl.fish"]
 
 [tool.setuptools.dynamic]
 version = { attr = "bl.__version__" }

@@ -128,9 +128,11 @@ def find_spec_file(config: Path, workdir: Path) -> tuple[Dict[str, Any], Path]:
             # If the file is not in the current directory, check inside the odoo subdirectory
             odoo_config = config.parent / "odoo" / config.name
             # TODO(franz): should use rich console for prettiness
+
             if not odoo_config.exists():
                 print(f"Error: Neither '{config}' nor '{odoo_config}' exists.")
-                return None
+                return None, workdir
+
             config = odoo_config
         else:
             print(f"Error: File '{config}' does not exist.")
@@ -149,7 +151,11 @@ def find_spec_file(config: Path, workdir: Path) -> tuple[Dict[str, Any], Path]:
 
 
 def load_spec_file(
-    config: Path, frozen: Path, workdir: Path, overrides: list[Path] | None = None
+    config: Path,
+    frozen: Path,
+    workdir: Path,
+    overrides: list[Path] | None = None,
+    repository: str | None = None,
 ) -> Optional[ProjectSpec]:
     """
     Loads and parses the project specification from a YAML file.
@@ -191,7 +197,7 @@ def load_spec_file(
             print(f"Error parsing override YAML file '{override}': {e}")
 
     frozen_mapping: Dict[str, Dict[str, Dict[str, str]]] = {}
-    frozen_path = frozen or Path(config).with_name("frozen.yaml")
+    frozen_path = frozen or Path(workdir).with_name("frozen.yaml")
     if frozen_path.exists():
         try:
             with frozen_path.open("r") as frozen_file:
@@ -203,6 +209,9 @@ def load_spec_file(
 
     repos: Dict[str, RepoInfo] = {}
     for repo_name, repo_data in data.items():
+        if repository is not None and repo_name != repository:
+            continue
+
         modules = get_with_syntax_check(repo_name, repo_data, "modules", list)
         editable = get_with_syntax_check(repo_name, repo_data, "editable", bool)
         src = get_with_syntax_check(repo_name, repo_data, "src", str)
