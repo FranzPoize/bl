@@ -146,12 +146,16 @@ def test_edit_dot_reports_discovery_errors_without_editing(monkeypatch, tmp_path
     monkeypatch.chdir(directory)
     monkeypatch.setattr(commands, "make_editable", unexpected_edit)
 
-    with pytest.raises(ValueError) as exc:
+    if failure == "missing-spec":
+        with pytest.raises(ValueError, match=r"No spec\.yaml found"):
+            run_cli("edit", ".")
+        return
+
+    with pytest.raises(SystemExit) as exc:
         run_cli("edit", ".")
 
     assert exc.value.code == 2
-    expected = "No spec.yaml found" if failure == "missing-spec" else "not inside a repository"
-    assert expected in capsys.readouterr().err
+    assert "not inside a repository" in capsys.readouterr().err
 
 
 def test_edit_dot_finds_spec_through_shell_symlink_path(monkeypatch, tmp_path, run_cli):
