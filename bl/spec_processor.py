@@ -837,20 +837,12 @@ class RepoProcessor:
 
             except Exception as e:
                 self.progress.update(self.task_id, status=f"[red]Error: {str(e)}")
-                raise e
                 return SpecProcessingResult(
                     BLReturn.ERROR,
                     self.name,
                     [],
                     e,
                 )
-
-        return SpecProcessingResult(
-            BLReturn.ERROR,
-            self.name,
-            [],
-            None,
-        )
 
 
 async def process_project(
@@ -919,3 +911,4 @@ async def process_project(
         if len(in_errors) > 0:
             for r in in_errors:
                 console.print(f"[red]{r.name}[/red]:\n[bright_black]{traceback.print_exception(r.exception)}[/]")
+            return -1

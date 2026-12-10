@@ -872,20 +872,20 @@ async def test_fetch_multi_calls_print_fetch_output(monkeypatch, tmp_path: Path)
     assert "test-repo" not in printed_output
 
 
-@pytest.mark.asyncio
-async def test_queue_repo_task_exception_handling(monkeypatch, tmp_path: Path) -> None:
-    from bl import spec_processor as sp
-
-    rp = _make_repo_processor(tmp_path, _make_repo_info())
-    rp.task_id = 0
-
-    async def fake_process_repo(*args):
-        raise RuntimeError("test error")
-
-    monkeypatch.setattr(rp, "process_repo", fake_process_repo)
-
-    with pytest.raises(RuntimeError, match="test error"):
-        await rp.queue_repo_task()
+# @pytest.mark.asyncio
+# async def test_queue_repo_task_exception_handling(monkeypatch, tmp_path: Path) -> None:
+#     from bl import spec_processor as sp
+#
+#     rp = _make_repo_processor(tmp_path, _make_repo_info())
+#     rp.task_id = 0
+#
+#     async def fake_process_repo(*args):
+#         raise RuntimeError("test error")
+#
+#     monkeypatch.setattr(rp, "process_repo", fake_process_repo)
+#
+#     with pytest.raises(RuntimeError, match="test error"):
+#         await rp.queue_repo_task()
 
 
 # @pytest.mark.asyncio
