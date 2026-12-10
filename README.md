@@ -11,20 +11,39 @@ You need Python >= 3.12.
 
 `pipx install bl-odoo`
 
+## Completions
+
+BL ships completion scripts for Bash, Fish and Zsh. When installed with pipx 1.16 or later,
+Bash (with bash-completion enabled) and Fish load the scripts from the default pipx locations.
+For Zsh, add the following line to `~/.zshrc` before the call to `compinit`.
+[How pipx exposes shell completions](https://pipx.pypa.io/stable/how-to/shell-completions.html)
+
+```zsh
+fpath+=("$(pipx environment --value PIPX_COMPLETION_DIR)/zsh/site-functions")
+```
+
+Open a new shell in your project root. Type `bl edit serv` and press Tab. If
+`odoo/external-src/server-tools` exists, `server-tools` appears among the matches.
+
 ## Usage
 
-For all those command `bl` will try to look in the current directory. If it does find the spec file
- it will try to look in the child `odoo` directory. (i.e. you can launch `bl` in the root of you project)
-You can also override the default paths and verbosity with:
+Run BL from the directory containing `spec.yaml` or from a project root containing
+`odoo/spec.yaml`. Place options after the subcommand. For example, `bl diff -r server-tools`
+shows changes for the `server-tools` entry in the project spec.
 
-- `-c/--config`: path to the project spec file (default: `spec.yaml`)
-- `-z/--frozen`: path to the frozen spec file (default: `frozen.yaml`)
-- `-o/--config-override`: path to an override config to extend the project specification
-- `-j/--concurrency`: number of concurrent tasks (default: `28`)
-- `-b/--use-bindfs`: use bindfs instead of creating symlinks (requires `user_allow_other` in `/etc/fuse.conf`)
-- `-w/--workdir`: working directory, defaults to the directory of `--config`
-- `-N/--no-check-version`: do not check PyPI for a newer BL version before running
-- `--log-level`: one of `DEBUG`, `INFO`, `WARNING`, `ERROR`, `CRITICAL` (default: `WARNING`)
+BL no longer checks PyPI on startup. When upgrading, remove `-N` or
+`--no-check-version` from existing scripts.
+
+| Option | Purpose |
+| --- | --- |
+| `-c, --config PATH` | Select the project spec. |
+| `-z, --frozen PATH` | Select the frozen spec file. The default filename is `frozen.yaml`. |
+| `-o, --config-override PATH` | Apply an override file. Repeat the option to apply several files in order. |
+| `-r, --repository NAME` | Load only the named repository from the spec. Use its top-level YAML key. |
+| `-j, --concurrency N` | Run up to this many tasks concurrently. The default is 28. |
+| `-b, --use-bindfs` | Use bindfs for module links. This requires `user_allow_other` in `/etc/fuse.conf`. |
+| `-w, --workdir PATH` | Use this working directory. The default is the directory containing the spec. |
+| `--log-level LEVEL` | Choose `DEBUG`, `INFO`, `WARNING`, `ERROR` or `CRITICAL`. The default is `WARNING`. |
 
 Per-project config is stored in `$XDG_CONFIG_HOME/bl/<project>/config.ini`.
 Git commands run without terminal prompts, so credentials for private repos must already be configured.
@@ -32,22 +51,17 @@ Git commands run without terminal prompts, so credentials for private repos must
 ### Build
 
 ```bash
-bl build [-c PATH_TO_SPEC] [-z PATH_TO_FROZEN] [-o CONFIG_OVERRIDE] [-j CONCURRENCY] [-b/--use-bindfs] [-w WORKDIR] [-N/--no-check-version] [--log-level LEVEL]
+bl build
+bl build -r server-tools
 ```
 
-#### What does it do
-It does what ak build does.
-Managed repos get a BL pre-commit hook to avoid accidental commits. Repos marked editable are skipped.
+Build prepares the repositories and module links defined in the spec. Use `-r` to
+select one repository. BL adds a pre-commit hook to managed repositories to guard
+against accidental commits. Later builds skip the Git update for repositories
+recorded as editable.
 
-#### Params
-* `PATH_TO_SPEC` path to your spec (default: `spec.yaml`)
-* `PATH_TO_FROZEN` path to your frozen spec (default: `frozen.yaml`)
-* `CONFIG_OVERRIDE` path to an override config to extend the project specification
-* `CONCURRENCY` number of module clone simultaneously (default: `28`)
-* `--use-bindfs` use bindfs instead of creating symlinks (requires `user_allow_other` in `/etc/fuse.conf`)
-* `WORKDIR` working directory; if omitted, the directory containing `spec.yaml`
-* `--no-check-version` skip the PyPI version check
-* `LEVEL` log level (see `--log-level` above)
+A build can currently reach 100% and exit with status 1 while collecting
+repository results. This also affects single-repository builds.
 
 #### How it looks
 <img width="1683" height="756" alt="bl_build" src="https://github.com/user-attachments/assets/22fc1565-3a54-4f57-9b85-a11263b9b536" />
@@ -55,84 +69,68 @@ Managed repos get a BL pre-commit hook to avoid accidental commits. Repos marked
 ### Freeze
 
 ```bash
-bl freeze [-c PATH_TO_SPEC] [-z PATH_TO_FROZEN] [-o CONFIG_OVERRIDE] [-j CONCURRENCY] [-w WORKDIR] [-N/--no-check-version] [--log-level LEVEL]
+bl freeze
+bl freeze -r server-tools -z server-tools.frozen.yaml
 ```
 
-#### What does it do
-It does what ak freeze does
-
-#### Params
-* `PATH_TO_SPEC` path to your spec (default: `spec.yaml`)
-* `PATH_TO_FROZEN` path to your frozen spec (default: `frozen.yaml`)
-* `CONFIG_OVERRIDE` path to an override config to extend the project specification
-* `CONCURRENCY` number of module clone simultaneously (default: `28`)
-* `WORKDIR` working directory; if omitted, the directory containing `spec.yaml`
-* `--no-check-version` skip the PyPI version check
-* `LEVEL` log level (see `--log-level` above)
+Freeze records the commit IDs of the Git refs listed in the spec. The first
+command writes `frozen.yaml` in the project workdir. The second writes a separate
+file containing only `server-tools`, preserving the full project's freeze file.
 
 ### Diff
 
 ```bash
-bl diff [-c PATH_TO_SPEC] [-z PATH_TO_FROZEN] [-o CONFIG_OVERRIDE] [-j CONCURRENCY] [-w WORKDIR] [-N/--no-check-version] [--log-level LEVEL]
+bl diff
+bl diff -r server-tools
 ```
 
-#### What does it do
-Shows diff for all dirty repos in the project.
-
-#### Params
-* `PATH_TO_SPEC` path to your spec (default: `spec.yaml`)
-* `PATH_TO_FROZEN` path to your frozen spec (default: `frozen.yaml`)
-* `CONFIG_OVERRIDE` path to an override config to extend the project specification
-* `CONCURRENCY` number of module clone simultaneously (default: `28`)
-* `WORKDIR` working directory; if omitted, the directory containing `spec.yaml`
-* `--no-check-version` skip the PyPI version check
-* `LEVEL` log level (see `--log-level` above)
+Show staged and unstaged diffs across the repositories in the spec, or select
+one repository with `-r`.
 
 ### Edit
 
 ```bash
-bl edit REPOSITORY_NAME [--remove] [options]
-bl edit . [--remove] [options]
+bl edit server-tools
+bl edit .
+bl edit --list
 ```
 
-#### What does it do
-Turns a managed repo into an editable/full checkout: disables sparse checkout, fetches full content/history, removes the BL locking hook, and saves the editable state.
+Use `bl edit NAME` before committing locally. BL disables sparse checkout,
+refetches from all configured remotes, removes its locking hook and records the
+repository as editable in the per-project config. Use `bl edit --list` to print
+the repository names saved there, one per line.
 
-Use `bl edit <repo>` before committing locally. Editable repos are remembered and skipped by future builds.
+From inside a checkout, `bl edit .` selects the repository containing the current
+directory, including repositories with a custom `target_folder`. BL first checks
+`odoo/spec.yaml` under the current directory, then looks for `spec.yaml` in the
+current directory and up to seven parents. Use `-c` to select a spec explicitly.
 
-Use `bl edit .` from a repository or one of its subdirectories to make that repository editable.
-BL uses the nearest `spec.yaml` in the current directory or up to five parent directories,
-then matches your location against the repositories in that spec, including custom `target_folder` paths.
-An explicit `-c/--config` selects the spec instead; `-w/--workdir` still overrides its working directory.
-The command fails if no nearby spec exists or the current directory is outside its repositories.
+To remove a saved editable entry and see which entries remain, use both flags together.
 
-Use `bl edit <repo> --remove` (or `bl edit . --remove`) to delete only the saved editable status. It does not reset or
-otherwise change the checkout; the next `bl build` will manage the repo again.
+```bash
+bl edit server-tools --remove --list
+```
 
-#### Params
-* `REPOSITORY_NAME` repo to make editable, or `.` for the current repo
-* `--remove` remove the repo's saved editable status
-* `options` same shared options as above
+In the current implementation, `--remove` on its own
+continues into the operation that makes the repository editable again.
 
 ### Clean
 
 ```bash
-bl clean [-c PATH_TO_SPEC] [-o CONFIG_OVERRIDE] [-w WORKDIR] [-N/--no-check-version] [--log-level LEVEL] [--remove] [--unlink] [--force] [--dry-run]
+bl clean --dry-run
+bl clean -r server-tools --dry-run
 ```
 
-#### What does it do
-By default it scans all repos in the spec for dirty git state and resets them with `git reset --hard`.
+By default, BL checks repositories for local changes and asks before resetting
+dirty checkouts with `git reset --hard`. Use `-r` to limit this check to one
+repository.
 
-#### Params
-* `PATH_TO_SPEC` path to your spec (default: `spec.yaml`)
-* `CONFIG_OVERRIDE` path to an override config to extend the project specification
-* `WORKDIR` working directory; if omitted, the directory containing `spec.yaml`
-* `--no-check-version` skip the PyPI version check
-* `LEVEL` log level (see `--log-level` above)
-* `--remove` delete `src` and `external-src` directories
-* `--unlink` also clean the links directory
-* `--force` remove confirmation prompts
-* `--dry-run` just output what it would do
+- `--remove` deletes the workdir's `src` and `external-src` directories.
+- `--unlink` clears the contents of the workdir's `links` directory.
+- `--force` skips the directory deletion prompts.
+- `--dry-run` previews the cleanup.
+
+Both `--remove` and `--unlink` act on the whole workdir even when `-r` is set.
 
 ### Init
 
@@ -206,13 +204,6 @@ folder_name:
     ...
   patch_globs:
     - ../../patches/patch_folder/*
-```
-
-## Completions
-
-Completions should work automatically except for zsh. You need pipx's site-functions in you fpath. You can add this line to your `~/.zshrc` before compinit:
-```
-fpath+=("$(pipx environment --value PIPX_COMPLETION_DIR)/zsh/site-functions")
 ```
 
 ## Benchmarks
