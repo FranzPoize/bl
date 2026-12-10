@@ -1,89 +1,74 @@
 from __future__ import annotations
 
-import json
 import os
 import subprocess
 import sys
 from pathlib import Path
-from types import ModuleType, SimpleNamespace
+from unittest.mock import AsyncMock, Mock
 
+import copier
 import pytest
 
 import bl
-
-copier_stub = ModuleType("copier")
-copier_stub.run_copy = lambda *args, **kwargs: None
-sys.modules.setdefault("copier", copier_stub)
 import bl.__main__ as bl_main
+from bl import commands
+from tests.test_frozen_processor import _init_test_repo, _run_git
 
 
-def test_check_last_version_queries_pip_and_warns_when_older(monkeypatch):
-    calls = []
-    printed = []
+@pytest.fixture
+def run_cli(monkeypatch):
+    monkeypatch.setattr(commands, "setup_logging", lambda level: None)
 
-    def fake_run(args, capture_output):
-        calls.append(args)
-        if args == ["which", "pip"]:
-            return subprocess.CompletedProcess(args, 0, stdout=b"/usr/bin/pip\n")
-        assert args == ["/usr/bin/pip", "index", "versions", "--json", "bl-odoo"]
-        return subprocess.CompletedProcess(args, 0, stdout=json.dumps({"versions": ["9.9.9"]}).encode())
+    def run(*args):
+        monkeypatch.setattr(sys, "argv", ["bl", *args])
+        bl_main.run()
+
+    return run
+
+
+def test_check_last_version_queries_pip_and_warns_when_older(monkeypatch, capsys):
+    def fake_run(args, *, capture_output):
+        assert capture_output
+        assert args == [sys.executable, "-m", "pip", "index", "versions", "--json", "bl-odoo"]
+        return subprocess.CompletedProcess(args, 0, stdout=b'{"versions": ["9.9.9"]}')
 
     monkeypatch.setattr(subprocess, "run", fake_run)
     monkeypatch.setattr(bl, "__version__", "0.0.1")
-    monkeypatch.setattr(bl_main.out_console, "print", lambda message: printed.append(message))
 
-    bl_main.check_last_version()
-
-    assert calls == [["which", "pip"], ["/usr/bin/pip", "index", "versions", "--json", "bl-odoo"]]
-    assert printed
-    assert "Yours is 0.0.1" in printed[0]
-    assert "Last is 9.9.9" in printed[0]
+    assert commands.check_last_version() is False
+    output = " ".join(capsys.readouterr().out.split())
+    assert "Yours is 0.0.1" in output
+    assert "Last is 9.9.9" in output
 
 
-@pytest.mark.parametrize(
-    ("argv", "expected_checks"),
-    [(["bl", "init", "dest"], 1), (["bl", "init", "-N", "dest"], 0)],
-)
-def test_run_checks_version_for_commands_unless_disabled(monkeypatch, argv, expected_checks):
-    checks = []
-    copies = []
-
-    monkeypatch.setattr(sys, "argv", argv)
-    monkeypatch.setattr(bl_main, "setup_logging", lambda level: None)
-    monkeypatch.setattr(bl_main, "check_last_version", lambda: checks.append(True))
-    monkeypatch.setattr(bl_main, "run_copy", lambda template, destination: copies.append((template, destination)))
+def test_init_copies_template_without_checking_version(monkeypatch, run_cli):
+    copy = Mock()
+    monkeypatch.setattr(copier, "run_copy", copy)
+    monkeypatch.setattr(commands, "check_last_version", lambda: pytest.fail("Unexpected version check"))
 
     with pytest.raises(SystemExit) as exc:
-        bl_main.run()
+        run_cli("init", "dest")
 
     assert exc.value.code == 0
-    assert len(checks) == expected_checks
-    assert copies[0][1] == Path("dest")
+    copy.assert_called_once_with("https://github.com/akretion/docky-odoo-template-shared", Path("dest"))
 
 
-def test_run_dispatches_edit_command(monkeypatch, tmp_path: Path):
-    calls = []
+def test_run_dispatches_edit_command(monkeypatch, tmp_path: Path, run_cli):
+    spec = tmp_path / "spec.yaml"
+    spec.write_text("test-repo: {}\n")
+    make_editable = AsyncMock()
+    monkeypatch.setattr(commands, "make_editable", make_editable)
 
-    async def fake_make_editable(repository_name, config, workdir):
-        calls.append((repository_name, config, workdir))
+    run_cli("edit", "test-repo", "-c", str(spec), "-w", str(tmp_path))
 
-    monkeypatch.setattr(
-        sys, "argv", ["bl", "edit", "test-repo", "-N", "-c", str(tmp_path / "spec.yaml"), "-w", str(tmp_path)]
-    )
-    monkeypatch.setattr(bl_main, "setup_logging", lambda level: None)
-    monkeypatch.setattr(bl_main, "load_spec_file", lambda *args: SimpleNamespace(repos={}, workdir=tmp_path))
-    monkeypatch.setattr(bl_main, "make_editable", fake_make_editable)
-
-    bl_main.run()
-
-    assert calls == [(Path("test-repo"), tmp_path / "spec.yaml", tmp_path)]
+    make_editable.assert_awaited_once_with(Path("test-repo"), spec, tmp_path)
 
 
 @pytest.mark.parametrize(
     "relative_directory",
     ["external-src/test-repo", "external-src/test-repo/module", "external-src/test-repo/module/models/deep"],
 )
-def test_edit_dot_makes_containing_repo_editable(monkeypatch, tmp_path, relative_directory):
+def test_edit_dot_makes_containing_repo_editable(monkeypatch, tmp_path, relative_directory, run_cli):
     from bl import config as bl_config
     from bl import editable
 
@@ -102,22 +87,20 @@ def test_edit_dot_makes_containing_repo_editable(monkeypatch, tmp_path, relative
         return 0, "", ""
 
     monkeypatch.chdir(directory)
-    monkeypatch.setattr(sys, "argv", ["bl", "edit", ".", "-N"])
-    monkeypatch.setattr(bl_main, "setup_logging", lambda level: None)
     monkeypatch.setattr(editable, "run_git", fake_run_git)
     monkeypatch.setattr(editable, "remove_locking_pre_commit", fake_remove_hook)
-    monkeypatch.setattr(bl_config, "xdg_config_home", lambda: tmp_path / "xdg")
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
 
-    bl_main.run()
+    run_cli("edit", ".")
 
     assert calls
     assert all(path == project / "external-src" / "test-repo" for _, path in calls)
     assert ("remove-hook", project / "external-src" / "test-repo") in calls
-    assert bl_config.load_config("project")["editable"] == {"test-repo": "True"}
+    assert dict(bl_config.load_config("project")["editable"]) == {"test-repo": "True"}
 
 
 @pytest.mark.parametrize("explicit_config", [False, True])
-def test_edit_dot_respects_target_folder_and_explicit_options(monkeypatch, tmp_path, explicit_config):
+def test_edit_dot_respects_target_folder_and_explicit_options(monkeypatch, tmp_path, explicit_config, run_cli):
     project = tmp_path / "project"
     directory = project / "custom" / "checkout" / "module"
     directory.mkdir(parents=True)
@@ -128,17 +111,15 @@ def test_edit_dot_respects_target_folder_and_explicit_options(monkeypatch, tmp_p
     async def fake_make_editable(*args):
         calls.append(args)
 
-    argv = ["bl", "edit", ".", "-N"]
+    argv = ["edit", "."]
     if explicit_config:
         # Even a nearer default spec must not override an explicit config.
         (directory / "spec.yaml").write_text("unrelated: {}\n")
         argv += ["-c", os.path.relpath(spec, directory), "-w", str(project)]
     monkeypatch.chdir(directory)
-    monkeypatch.setattr(sys, "argv", argv)
-    monkeypatch.setattr(bl_main, "setup_logging", lambda level: None)
-    monkeypatch.setattr(bl_main, "make_editable", fake_make_editable)
+    monkeypatch.setattr(commands, "make_editable", fake_make_editable)
 
-    bl_main.run()
+    run_cli(*argv)
 
     assert len(calls) == 1
     name, config, workdir = calls[0]
@@ -148,7 +129,7 @@ def test_edit_dot_respects_target_folder_and_explicit_options(monkeypatch, tmp_p
 
 
 @pytest.mark.parametrize("failure", ["missing-spec", "outside-repo", "nearest-spec"])
-def test_edit_dot_reports_discovery_errors_without_editing(monkeypatch, tmp_path, capsys, failure):
+def test_edit_dot_reports_discovery_errors_without_editing(monkeypatch, tmp_path, capsys, failure, run_cli):
     project = tmp_path / "project"
     directory = project / "external-src" / "test-repo" / "module"
     if failure == "outside-repo":
@@ -163,19 +144,17 @@ def test_edit_dot_reports_discovery_errors_without_editing(monkeypatch, tmp_path
         pytest.fail("Discovery failure must not make any repository editable")
 
     monkeypatch.chdir(directory)
-    monkeypatch.setattr(sys, "argv", ["bl", "edit", ".", "-N"])
-    monkeypatch.setattr(bl_main, "setup_logging", lambda level: None)
-    monkeypatch.setattr(bl_main, "make_editable", unexpected_edit)
+    monkeypatch.setattr(commands, "make_editable", unexpected_edit)
 
     with pytest.raises(SystemExit) as exc:
-        bl_main.run()
+        run_cli("edit", ".")
 
     assert exc.value.code == 2
-    expected = "No spec.yaml found" if failure in ("missing-spec", "too-deep") else "not inside a repository"
+    expected = "No spec.yaml found" if failure == "missing-spec" else "not inside a repository"
     assert expected in capsys.readouterr().err
 
 
-def test_edit_dot_finds_spec_through_shell_symlink_path(monkeypatch, tmp_path):
+def test_edit_dot_finds_spec_through_shell_symlink_path(monkeypatch, tmp_path, run_cli):
     checkout = tmp_path / "store" / "repo"
     (checkout / "module").mkdir(parents=True)
     project = tmp_path / "project"
@@ -190,61 +169,44 @@ def test_edit_dot_finds_spec_through_shell_symlink_path(monkeypatch, tmp_path):
 
     monkeypatch.chdir(link / "module")
     monkeypatch.setenv("PWD", str(link / "module"))
-    monkeypatch.setattr(sys, "argv", ["bl", "edit", ".", "-N"])
-    monkeypatch.setattr(bl_main, "setup_logging", lambda level: None)
-    monkeypatch.setattr(bl_main, "make_editable", fake_make_editable)
+    monkeypatch.setattr(commands, "make_editable", fake_make_editable)
 
-    bl_main.run()
+    run_cli("edit", ".")
 
     assert calls == [("test-repo", project / "spec.yaml", None)]
 
 
-def test_run_dispatches_remove_editable_command(monkeypatch, tmp_path: Path):
-    calls = []
+def test_run_dispatches_remove_editable_command(monkeypatch, tmp_path: Path, run_cli):
+    spec = tmp_path / "spec.yaml"
+    spec.write_text("test-repo: {}\n")
+    remove_editable = Mock()
+    make_editable = AsyncMock()
+    monkeypatch.setattr(commands, "remove_editable", remove_editable)
+    monkeypatch.setattr(commands, "make_editable", make_editable)
 
-    def fake_remove_editable(repository_name, config, workdir):
-        calls.append((repository_name, config, workdir))
+    run_cli("edit", "test-repo", "--remove", "-c", str(spec), "-w", str(tmp_path))
 
-    monkeypatch.setattr(
-        sys,
-        "argv",
-        [
-            "bl",
-            "edit",
-            "test-repo",
-            "--remove",
-            "-N",
-            "-c",
-            str(tmp_path / "spec.yaml"),
-            "-w",
-            str(tmp_path),
-        ],
-    )
-    monkeypatch.setattr(bl_main, "setup_logging", lambda level: None)
-    monkeypatch.setattr(bl_main, "load_spec_file", lambda *args: SimpleNamespace(repos={}, workdir=tmp_path))
-    monkeypatch.setattr(bl_main, "remove_editable", fake_remove_editable)
-
-    bl_main.run()
-
-    assert calls == [(Path("test-repo"), tmp_path / "spec.yaml", tmp_path)]
+    remove_editable.assert_called_once_with(Path("test-repo"), spec, tmp_path)
+    make_editable.assert_not_awaited()
 
 
-def test_edit_dot_removes_containing_repo_saved_status(monkeypatch, tmp_path: Path):
+def test_edit_dot_removes_containing_repo_saved_status(monkeypatch, tmp_path: Path, run_cli):
     from bl import config as bl_config
 
     project = tmp_path / "project" / "odoo"
-    directory = project / "external-src" / "test-repo" / "module"
-    directory.mkdir(parents=True)
+    remote, _, _ = _init_test_repo(tmp_path)
+    checkout = project / "external-src" / "test-repo"
+    checkout.parent.mkdir(parents=True)
+    _run_git(checkout.parent, "clone", remote.as_uri(), checkout.name)
+    directory = checkout / "module"
+    directory.mkdir()
     (project / "spec.yaml").write_text("test-repo: {}\nother-repo: {}\n")
-    monkeypatch.setattr(bl_config, "xdg_config_home", lambda: tmp_path / "xdg")
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
     config = bl_config.load_config("project")
     config["editable"] = {"test-repo": "True", "other-repo": "True"}
     bl_config.write_config("project", config)
 
     monkeypatch.chdir(directory)
-    monkeypatch.setattr(sys, "argv", ["bl", "edit", ".", "--remove", "-N"])
-    monkeypatch.setattr(bl_main, "setup_logging", lambda level: None)
+    run_cli("edit", ".", "--remove")
 
-    bl_main.run()
-
-    assert bl_config.load_config("project")["editable"] == {"other-repo": "True"}
+    assert dict(bl_config.load_config("project")["editable"]) == {"other-repo": "True"}

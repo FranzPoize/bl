@@ -6,7 +6,8 @@ import pytest
 
 from bl import config as bl_config
 from bl import editable, utils
-from bl.types import OriginType, ProjectSpec, RefspecInfo, RepoInfo
+from bl.types import ProjectSpec
+from tests.test_frozen_processor import _init_test_repo, _run_git
 
 
 @pytest.mark.asyncio
@@ -32,44 +33,31 @@ async def test_remove_locking_pre_commit_removes_bl_precommit_hook(monkeypatch, 
 async def test_make_editable_fetches_full_repo_removes_hook_and_writes_state(monkeypatch, tmp_path: Path) -> None:
     workdir = tmp_path / "project" / "odoo"
     module_path = workdir / "external-src" / "test-repo"
-    module_path.mkdir(parents=True)
-    repo_info = RepoInfo(
-        modules=[],
-        remotes={"origin": "https://example.com/repo.git"},
-        refspecs=[RefspecInfo("origin", "main", OriginType.BRANCH, None)],
-        target_folder=None,
-    )
-    project_spec = ProjectSpec({"test-repo": repo_info}, workdir)
-    calls = []
+    module_path.parent.mkdir(parents=True)
+    remote, _, _ = _init_test_repo(tmp_path)
+    _run_git(remote, "branch", "feature")
+    _run_git(module_path.parent, "clone", "--single-branch", "--filter=blob:none", remote.as_uri(), module_path.name)
+    _run_git(module_path, "remote", "add", "upstream", remote.as_uri())
+    _run_git(module_path, "sparse-checkout", "init", "--cone")
+    hook = module_path / ".git" / "hooks" / "pre-commit"
+    utils.add_locking_pre_commit("test-repo", module_path)
+    spec = workdir / "spec.yaml"
+    spec.write_text("test-repo: {}\n")
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
 
-    async def fake_run_git(*args, cwd=None):
-        calls.append((args, cwd))
-        if args == ("fetch", "--unshallow"):
-            return 1, "", "already complete"
-        return 0, "", ""
+    await editable.make_editable("test-repo", spec, workdir)
 
-    async def fake_remove_locking_pre_commit(path):
-        calls.append((("remove-locking-pre-commit",), path))
-        return 0, "", ""
-
-    monkeypatch.setattr(editable, "load_spec_file", lambda spec, frozen, wd, overrides: project_spec)
-    monkeypatch.setattr(editable, "run_git", fake_run_git)
-    monkeypatch.setattr(editable, "remove_locking_pre_commit", fake_remove_locking_pre_commit)
-    monkeypatch.setattr(bl_config, "xdg_config_home", lambda: tmp_path / "xdg")
-
-    await editable.make_editable("test-repo", tmp_path / "spec.yaml", workdir)
-
-    git_args = [args for args, cwd in calls]
-    assert git_args[:2] == [("fetch", "--unshallow"), ("fetch", "origin")]
-    assert ("sparse-checkout", "disable") in git_args
-    assert ("config", "--unset", "extensions.partialClone") in git_args
-    assert ("config", "--unset", "promisor") in git_args
-    assert ("config", "--unset", "remote.origin.partialclonefilter") in git_args
-    assert ("fetch", "--refetch", "origin") in git_args
-    assert (("remove-locking-pre-commit",), module_path) in calls
-
+    branches = _run_git(module_path, "for-each-ref", "--format=%(refname:short)", "refs/remotes").splitlines()
+    assert "upstream/feature" in branches
+    assert _run_git(module_path, "config", "--bool", "core.sparseCheckout") == "false"
+    config_keys = _run_git(module_path, "config", "--local", "--name-only", "--list").splitlines()
+    assert "extensions.partialclone" not in config_keys
+    assert "remote.origin.partialclonefilter" not in config_keys
+    assert not hook.exists()
     config = bl_config.load_config("project")
     assert config["editable"]["test-repo"] == "True"
+    assert "origin/feature" in branches
+    assert "remote.origin.promisor" not in config_keys
 
 
 def test_remove_editable_deletes_only_requested_saved_status(monkeypatch, tmp_path: Path) -> None:
