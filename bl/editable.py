@@ -82,6 +82,46 @@ def remove_editable(repository_name: str, spec: Path, workdir: Path) -> bool:
     return True
 
 
+async def _prepare_editable_checkout(module_path: Path) -> tuple[int, str]:
+    ret, out, err = await run_git("remote", cwd=module_path)
+    if ret != 0:
+        return ret, err
+    remotes = out.splitlines()
+
+    clone_settings = ["extensions.partialClone"]
+    for remote in remotes:
+        # Keep custom fetch mappings and add the all-branches mapping only once.
+        refspec = f"+refs/heads/*:refs/remotes/{remote}/*"
+        ret, _, err = await run_git(
+            "config", "--fixed-value", "--replace-all", f"remote.{remote}.fetch", refspec, refspec, cwd=module_path
+        )
+        if ret != 0:
+            return ret, err
+
+        # With multiple remotes, fetch --all drops the depth and filter options.
+        _, shallow, _ = await run_git("rev-parse", "--is-shallow-repository", cwd=module_path)
+        depth_args = ["--unshallow"] if shallow.strip() == "true" else []
+        ret, _, err = await run_git("fetch", "--refetch", "--no-filter", *depth_args, remote, cwd=module_path)
+        if ret != 0:
+            return ret, err
+        clone_settings.extend([f"remote.{remote}.promisor", f"remote.{remote}.partialclonefilter"])
+
+    ret, shallow, err = await run_git("rev-parse", "--is-shallow-repository", cwd=module_path)
+    if ret != 0:
+        return ret, err
+    if shallow.strip() == "true":
+        return 1, "The repository still has shallow history."
+
+    ret, _, err = await run_git("sparse-checkout", "disable", cwd=module_path)
+    if ret != 0:
+        return ret, err
+    for key in clone_settings:
+        ret, _, err = await run_git("config", "--unset-all", key, cwd=module_path)
+        if ret not in (0, 5):  # An absent config key is already clean.
+            return ret, err
+    return 0, ""
+
+
 async def make_editable(repository_name: str, spec: Path, workdir: Path):
     project_spec = load_spec_file(spec, None, workdir, [])
     if str(repository_name) not in project_spec.repos:
@@ -95,34 +135,11 @@ async def make_editable(repository_name: str, spec: Path, workdir: Path):
     if not module_path.exists():
         console.err(f"[red]Repository {repository_name} does not exists[/]")
 
-    # git fetch --unshallow origin 2>/dev/null || git fetch origin
-    ret, out, err = await run_git("fetch", "--unshallow", cwd=module_path)
-
+    ret, err = await _prepare_editable_checkout(module_path)
     if ret != 0:
-        ret, out, err = await run_git("fetch", "--all", cwd=module_path)
-
-        if ret != 0:
-            console.print(f"[red]Editable error:[/] Couldn't fetch repo\n{err}")
-    console.print(f"[green]Repo [yellow]{repository_name}[/] unshallowed[/]")
-
-    # git sparse-checkout disable
-    ret, out, err = await run_git("sparse-checkout", "disable", cwd=module_path)
-    console.print(f"[green]Repo [yellow]{repository_name}[/] unsparsed[/]")
-    # git config --unset extensions.partialClone 2>/dev/null || true
-    ret, out, err = await run_git("config", "--unset", "extensions.partialClone", cwd=module_path)
-    # git config --unset remote.origin.promisor 2>/dev/null || true
-    ret, out, err = await run_git("config", "--unset", "promisor", cwd=module_path)
-    # git config --unset remote.origin.partialclonefilter 2>/dev/null || true
-    ret, out, err = await run_git("config", "--unset", "remote.origin.partialclonefilter", cwd=module_path)
-    console.print(f"[green]Repo [yellow]{repository_name}[/] reconfigured[/]")
-    # git remote set-branches origin "*"
-    # this remove the constraint on head mapping to allow mapping all remote branches
-    ret, out, err = await run_git("remote", "set-branches", "origin", '"*"', cwd=module_path)
-    # git fetch --refetch origin
-    ret, out, err = await run_git("fetch", "--refetch", "--all", cwd=module_path)
-    if ret != 0:
-        # failed to fetch
+        console.print(f"[red]Could not make {repository_name} editable:[/] {err}")
         return False
+
     console.print(f"[green]Repo [yellow]{repository_name}[/] fetched fully[/]")
     ret, out, err = await remove_locking_pre_commit(module_path)
     console.print(f"[green]Removed commit locking pre-commit in [yellow]{repository_name}[/][/]")

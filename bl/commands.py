@@ -163,7 +163,9 @@ def run_bl_from_args(args, parser):
             elif args.list:
                 list_editable(args.config, args.workdir)
             else:
-                asyncio.run(make_editable(repository_name, args.config, args.workdir))
+                result = asyncio.run(make_editable(repository_name, args.config, args.workdir))
+                if result is False:
+                    sys.exit(1)
         elif args.command == "clean":
             ret = asyncio.run(
                 clean_project(

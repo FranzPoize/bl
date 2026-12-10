@@ -64,6 +64,24 @@ def test_run_dispatches_edit_command(monkeypatch, tmp_path: Path, run_cli):
     make_editable.assert_awaited_once_with(Path("test-repo"), spec, tmp_path)
 
 
+def test_edit_exits_with_failure_when_remote_cannot_be_fetched(monkeypatch, tmp_path, run_cli):
+    workdir = tmp_path / "project" / "odoo"
+    checkout = workdir / "external-src" / "test-repo"
+    checkout.mkdir(parents=True)
+    _run_git(checkout, "init", "-b", "main")
+    _run_git(checkout, "remote", "add", "oca", (tmp_path / "missing-repo").as_uri())
+    spec = workdir / "spec.yaml"
+    spec.write_text("test-repo: {}\n")
+    config_home = tmp_path / "config"
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(config_home))
+
+    with pytest.raises(SystemExit) as exc:
+        run_cli("edit", "test-repo", "-c", str(spec))
+
+    assert exc.value.code == 1
+    assert not (config_home / "bl" / "project" / "config.ini").exists()
+
+
 @pytest.mark.parametrize(
     "relative_directory",
     ["external-src/test-repo", "external-src/test-repo/module", "external-src/test-repo/module/models/deep"],
