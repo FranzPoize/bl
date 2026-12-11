@@ -75,7 +75,7 @@ jobs:
         working-directory: benchmark/ak_benchmark/
 
       - name: Compare results
-        run: dev_tool/check_diff.sh benchmark/bl_benchmark/external-src benchmark/ak_benchmark/external-src
+        run: dev_tool/check_diff.sh benchmark/bl_benchmark/odoo/external-src benchmark/ak_benchmark/external-src
 
   publish:
     name: Build and publish to PyPI
