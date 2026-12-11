@@ -3,7 +3,7 @@ from pathlib import Path
 
 import argcomplete
 
-from bl.utils import logical_cwd
+from bl.logical_cwd import logical_cwd
 
 
 def list_repo_folder(prefix="", parsed_args=None, **kwargs) -> list[str]:
